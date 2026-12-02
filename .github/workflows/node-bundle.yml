@@ -1,0 +1,248 @@
+# Reusable workflow: компактный production-архив Node.js для запуска через pm2.
+#
+# Собирает проект так же, как runtime-слой Dockerfile: npm ci, npm run build,
+# npm prune --omit=dev. В архив входят package.json, dist, production
+# node_modules, ecosystem.config.cjs и (опционально) extra-paths.
+# Исходники, тесты и dev-зависимости не входят.
+#
+# При upload: true архив прикрепляется к GitHub Release тега ref
+# (его создаёт version.yml). .env в архив не кладётся.
+
+name: Node bundle
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref для сборки (тег из version.yml). По умолчанию — текущий коммит"
+        type: string
+        default: ""
+      version:
+        description: "Версия в имени архива. Пусто — version из package.json"
+        type: string
+        default: ""
+      upload:
+        description: "Прикрепить архив к GitHub Release этого тега"
+        type: boolean
+        default: true
+      node-version-file:
+        description: "Файл с версией Node.js"
+        type: string
+        default: .nvmrc
+      node-version:
+        description: "Версия Node.js (если задана — важнее node-version-file)"
+        type: string
+        default: ""
+      working-directory:
+        type: string
+        default: .
+      build-script:
+        description: "npm-скрипт сборки"
+        type: string
+        default: build
+      extra-paths:
+        description: "Дополнительные файлы и каталоги относительно working-directory, по одному на строку"
+        type: string
+        default: ""
+      extra-apps:
+        description: "Дополнительные процессы pm2: «имя путь/к/скрипту», по одному на строку"
+        type: string
+        default: ""
+      asset-name:
+        description: "Имя архива. Пусто — <repo>-<version>-node.tar.gz"
+        type: string
+        default: ""
+    secrets:
+      token:
+        description: "Токен с правом писать в Release. По умолчанию GITHUB_TOKEN"
+        required: false
+    outputs:
+      asset:
+        description: "Имя опубликованного архива"
+        value: ${{ jobs.bundle.outputs.asset }}
+
+permissions:
+  contents: write
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    outputs:
+      asset: ${{ steps.pack.outputs.asset }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.token || github.token }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          node-version-file: ${{ inputs.node-version == '' && format('{0}/{1}', inputs.working-directory, inputs.node-version-file) || '' }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
+
+      - name: Install, build, drop devDependencies
+        env:
+          BUILD_SCRIPT: ${{ inputs.build-script }}
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm run "$BUILD_SCRIPT"
+          npm prune --omit=dev --ignore-scripts
+          test -f dist/main.js
+
+      - name: Pack production archive
+        id: pack
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+          EXTRA_PATHS: ${{ inputs.extra-paths }}
+          EXTRA_APPS: ${{ inputs.extra-apps }}
+          ASSET_NAME: ${{ inputs.asset-name }}
+        run: |
+          set -euo pipefail
+
+          name="$(node -p "require('./package.json').name")"
+          version="${VERSION_INPUT:-$(node -p "require('./package.json').version")}"
+          repo="${GITHUB_REPOSITORY##*/}"
+          asset="${ASSET_NAME:-${repo}-${version}-node.tar.gz}"
+
+          stage="$(mktemp -d)"
+          mkdir -p "$stage"
+          cp package.json "$stage/package.json"
+          cp -a dist "$stage/dist"
+          cp -a node_modules "$stage/node_modules"
+
+          find "$stage/dist" "$stage/node_modules" -type f \
+            \( -name '*.map' -o -name '*.tsbuildinfo' \) -delete
+
+          while IFS= read -r path; do
+            path="${path#"${path%%[![:space:]]*}"}"
+            path="${path%"${path##*[![:space:]]}"}"
+            [[ -z "$path" || "$path" == \#* ]] && continue
+            if [[ ! -e "$path" ]]; then
+              echo "extra path not found: $path" >&2
+              exit 1
+            fi
+            parent="$(dirname "$path")"
+            mkdir -p "$stage/$parent"
+            cp -a "$path" "$stage/$path"
+          done <<< "$EXTRA_PATHS"
+
+          REPO="$repo" PKG_NAME="$name" VERSION="$version" ASSET="$asset" STAGE="$stage" \
+            EXTRA_APPS="$EXTRA_APPS" \
+            node <<'JS'
+          const fs = require('fs');
+          const repo = process.env.REPO;
+          const name = process.env.PKG_NAME;
+          const version = process.env.VERSION;
+          const asset = process.env.ASSET;
+          const stage = process.env.STAGE;
+          const nodeMajor = process.versions.node.split('.')[0];
+          const apps = [{ name: repo, script: 'dist/main.js' }];
+          for (const line of (process.env.EXTRA_APPS || '').split('\n')) {
+            const trimmed = line.trim();
+            if (!trimmed || trimmed.startsWith('#')) continue;
+            const space = trimmed.indexOf(' ');
+            if (space < 1) {
+              throw new Error(`extra app must be "name script": ${trimmed}`);
+            }
+            const appName = trimmed.slice(0, space).trim();
+            const script = trimmed.slice(space + 1).trim();
+            if (!fs.existsSync(`${stage}/${script}`)) {
+              throw new Error(`extra app script not found: ${script}`);
+            }
+            apps.push({ name: `${repo}-${appName}`, script });
+          }
+          const body = apps
+            .map(
+              (app) => `    {
+              name: ${JSON.stringify(app.name)},
+              script: ${JSON.stringify(app.script)},
+              cwd: __dirname,
+              exec_mode: 'fork',
+              instances: 1,
+              autorestart: true,
+              env: { NODE_ENV: 'production' },
+            }`,
+            )
+            .join(',\n');
+
+          fs.writeFileSync(
+            `${stage}/ecosystem.config.cjs`,
+            `// Запуск: pm2 start ecosystem.config.cjs
+          // .env лежит рядом с этим файлом. Nest читает его из cwd.
+          module.exports = {
+            apps: [
+          ${body}
+            ],
+          };
+          `,
+          );
+
+          fs.writeFileSync(
+            `${stage}/NODE-BUNDLE.txt`,
+            `Production-сборка ${repo} ${version} (${name}) для Node.js ${nodeMajor} и pm2.
+          В архиве нет .env и нет dev-зависимостей. Распаковка не удаляет уже лежащий .env.
+
+          Нужен Node.js той же мажорной версии, что в .nvmrc (сейчас ${nodeMajor}).
+
+          Установка:
+            sudo mkdir -p /opt/apps/${repo}
+            sudo tar -xzf ${asset} -C /opt/apps/${repo}
+            # положить .env в /opt/apps/${repo}/.env
+
+          Запуск:
+            cd /opt/apps/${repo}
+            pm2 start ecosystem.config.cjs
+            pm2 save
+
+          Обновление:
+            cd /opt/apps/${repo}
+            pm2 stop ${repo}
+            sudo tar -xzf ${asset} -C /opt/apps/${repo}
+            pm2 restart ${repo}
+          `,
+          );
+          JS
+
+          archive="${RUNNER_TEMP}/${asset}"
+          tar -C "$stage" -czf "$archive" \
+            --owner=0 --group=0 --numeric-owner \
+            --sort=name \
+            .
+          rm -rf "$stage"
+
+          echo "asset=${asset}" >> "$GITHUB_OUTPUT"
+          echo "archive=${archive}" >> "$GITHUB_OUTPUT"
+          echo "Packed ${asset} ($(du -h "$archive" | awk '{print $1}'))"
+
+      - name: Upload to GitHub Release
+        if: inputs.upload
+        env:
+          GH_TOKEN: ${{ secrets.token || github.token }}
+          TAG: ${{ inputs.ref }}
+          ARCHIVE: ${{ steps.pack.outputs.archive }}
+          ASSET: ${{ steps.pack.outputs.asset }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TAG" ]]; then
+            echo "upload требует ref: тег релиза из version.yml" >&2
+            exit 1
+          fi
+          gh release upload "$TAG" "$ARCHIVE" --clobber
+          echo "Attached ${ASSET} to ${TAG}"
+
+      - name: Summary
+        run: |
+          {
+            echo "## Node.js bundle"
+            echo "\`${{ steps.pack.outputs.asset }}\`"
+            if [[ "${{ inputs.upload }}" == "true" ]]; then
+              echo "Прикреплён к релизу \`${{ inputs.ref }}\`."
+            fi
+            echo "Запуск: \`pm2 start ecosystem.config.cjs\` (Node.js из \`.nvmrc\`, файл \`.env\` рядом с \`package.json\`)."
+          } >> "$GITHUB_STEP_SUMMARY"

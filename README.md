@@ -9,6 +9,7 @@
 | [`codeql.yml`](.github/workflows/codeql.yml) | Статический анализ кода (CodeQL) |
 | [`pr-title.yml`](.github/workflows/pr-title.yml) | Проверка заголовка PR по Conventional Commits |
 | [`docker.yml`](.github/workflows/docker.yml) | Сборка Docker-образа, сканирование Trivy, публикация в GHCR |
+| [`node-bundle.yml`](.github/workflows/node-bundle.yml) | Компактный production-архив Node.js (`dist` + `node_modules`) в GitHub Release, запуск через pm2 |
 | [`version.yml`](.github/workflows/version.yml) | Автоповышение версии по Conventional Commits (только `main`) |
 | [`dependabot-auto-merge.yml`](.github/workflows/dependabot-auto-merge.yml) | Автомерж patch/minor PR от Dependabot после зелёного CI |
 | [`dependabot-sync.yml`](.github/workflows/dependabot-sync.yml) | Синхронизация `.github/dependabot.yml` с шаблоном из [`templates/dependabot/`](templates/dependabot) |
@@ -76,6 +77,16 @@ jobs:
       packages: write
     with:
       push: true
+      ref: ${{ needs.version.outputs.tag }}
+      version: ${{ needs.version.outputs.version }}
+
+  node-bundle: # main: архив для Node.js/pm2 в тот же GitHub Release
+    needs: version
+    if: needs.version.outputs.released == 'true'
+    uses: HUAYUN-vision/ci-cd-workflows/.github/workflows/node-bundle.yml@v1
+    permissions:
+      contents: write
+    with:
       ref: ${{ needs.version.outputs.tag }}
       version: ${{ needs.version.outputs.version }}
 
@@ -318,6 +329,64 @@ GitHub показывает такой манифест как `unknown/unknown`
 
 > `trivy-action` закреплён на SHA `v0.36.0`: версии ≤ 0.34.2 были скомпрометированы
 > в марте 2026 ([CVE-2026-33634](https://nvd.nist.gov/vuln/detail/cve-2026-33634)). Не меняйте на старые теги.
+
+## node-bundle
+
+Собирает то же, что runtime-слой Dockerfile: `npm ci --ignore-scripts`, `npm run build`,
+`npm prune --omit=dev`. Кладёт в `.tar.gz` только то, что нужно для запуска:
+
+- `package.json`
+- `dist/` (без source map и `tsbuildinfo`)
+- production `node_modules` (без source map)
+- `ecosystem.config.cjs` — `pm2 start ecosystem.config.cjs`
+- `NODE-BUNDLE.txt` — команды установки
+- каталоги из `extra-paths`, если заданы (например `xray/scripts`)
+
+Архив прикрепляется к GitHub Release тега, который создал `version.yml`
+(`<repo>-<version>-node.tar.gz`). `.env` в архив не входит.
+
+На сервере нужен Node.js той же мажорной версии, что в `.nvmrc`. Дальше:
+
+```bash
+sudo mkdir -p /opt/apps/<repo>
+sudo tar -xzf <repo>-<version>-node.tar.gz -C /opt/apps/<repo>
+# .env рядом с package.json
+cd /opt/apps/<repo>
+pm2 start ecosystem.config.cjs
+pm2 save
+```
+
+Вызывающий workflow обязан дать `contents: write` — токену нужно право дописать файл к релизу.
+`ref` — тег из `version.yml`, иначе в архив попадёт `package.json` до коммита `chore(release)`.
+
+| Input | По умолчанию | Описание |
+| ----- | ------------ | -------- |
+| `ref` | `''` | Git ref сборки (тег релиза) |
+| `version` | `''` | Версия в имени архива. Пусто — из `package.json` |
+| `upload` | `true` | Прикрепить архив к релизу `ref` |
+| `node-version-file` | `.nvmrc` | Файл с версией Node.js |
+| `node-version` | `''` | Явная версия Node.js |
+| `working-directory` | `.` | Папка проекта |
+| `build-script` | `build` | npm-скрипт сборки |
+| `extra-paths` | `''` | Дополнительные пути, по одному на строку |
+| `extra-apps` | `''` | Дополнительные процессы pm2: `имя путь/к/скрипту`, по строке. Имя процесса — `<repo>-<имя>` |
+| `asset-name` | `''` | Имя архива. Пусто — `<repo>-<version>-node.tar.gz` |
+
+| Secret | Описание |
+| ------ | -------- |
+| `token` | Токен с правом писать в Release. По умолчанию `GITHUB_TOKEN` |
+
+Дополнительные файлы, например скрипты xray:
+
+```yaml
+    with:
+      ref: ${{ needs.version.outputs.tag }}
+      version: ${{ needs.version.outputs.version }}
+      extra-paths: |
+        xray/scripts
+      extra-apps: |
+        visits dist/visits/visit-collector.js
+```
 
 ## dependabot-auto-merge
 
