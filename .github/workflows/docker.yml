@@ -1,8 +1,9 @@
 # Reusable workflow: сборка Docker-образа, сканирование Trivy, публикация в GHCR.
 #
 # - push: false (PR)  — образ только собирается и сканируется.
-# - push: true (main) — после сканирования публикуется с тегами
-#   X.Y.Z, X.Y, X (если передан version), latest и sha-<short>.
+# - push: true (main) — после сканирования публикуется только тег latest.
+#   Предыдущие версии пакета в GHCR удаляются. Git-теги релизов не трогаются.
+#   Input version оставлен для совместимости вызовов и на теги образа не влияет.
 
 name: Docker
 
@@ -18,7 +19,7 @@ on:
         type: string
         default: ""
       version:
-        description: "Версия образа (из version.yml), например 1.3.0"
+        description: "Не используется. Оставлен, чтобы вызовы с version не ломались"
         type: string
         default: ""
       image:
@@ -92,12 +93,7 @@ jobs:
         with:
           images: ${{ steps.name.outputs.image }}
           tags: |
-            type=semver,pattern={{version}},value=${{ inputs.version }},enable=${{ inputs.version != '' }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.version }},enable=${{ inputs.version != '' }}
-            type=semver,pattern={{major}},value=${{ inputs.version }},enable=${{ inputs.version != '' && !startsWith(inputs.version, '0.') }}
-            type=raw,value=latest,enable=${{ inputs.push }}
-            type=sha,prefix=sha-
-            type=ref,event=pr
+            type=raw,value=latest
 
       - uses: docker/setup-buildx-action@v4
 
@@ -144,6 +140,187 @@ jobs:
           cache-from: type=gha
           provenance: true
           sbom: true
+
+      - name: Keep only the published image
+        if: inputs.push && inputs.registry == 'ghcr.io'
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TOKEN: ${{ secrets.registry-password || github.token }}
+        run: |
+          # Оставляет в GHCR одну публикацию: digest, который только что запушили,
+          # и манифесты, на которые он ссылается (платформа, attestation, SBOM).
+          # Остальные версии пакета удаляет.
+          set -euo pipefail
+
+          : "${IMAGE:?}"
+          : "${DIGEST:?}"
+          : "${TOKEN:?}"
+
+          rest="${IMAGE#*/}"
+          owner="${rest%%/*}"
+          package="${rest#*/}"
+          if [[ "$IMAGE" != ghcr.io/* || -z "$owner" || -z "$package" || "$package" == "$rest" ]]; then
+            echo "expected ghcr.io/<owner>/<package>, got: ${IMAGE}"
+            exit 1
+          fi
+
+          package_enc=$(jq -rn --arg p "$package" '$p|@uri')
+          api_headers=(
+            -H "Authorization: Bearer ${TOKEN}"
+            -H "Accept: application/vnd.github+json"
+            -H "X-GitHub-Api-Version: 2022-11-28"
+          )
+
+          base=""
+          for kind in orgs users; do
+            code=$(curl -sS -o /tmp/ghcr-pkg.json -w '%{http_code}' "${api_headers[@]}" \
+              "https://api.github.com/${kind}/${owner}/packages/container/${package_enc}")
+            if [[ "$code" == "200" ]]; then
+              base="https://api.github.com/${kind}/${owner}/packages/container/${package_enc}"
+              break
+            fi
+          done
+          if [[ -z "$base" ]]; then
+            echo "package not found: ${owner}/${package}"
+            cat /tmp/ghcr-pkg.json
+            exit 1
+          fi
+
+          scope=$(jq -rn --arg s "repository:${owner}/${package}:pull" '$s|@uri')
+          reg_token=$(curl -fsS -u "user:${TOKEN}" \
+            "https://ghcr.io/token?service=ghcr.io&scope=${scope}" \
+            | jq -r '.token // empty')
+          if [[ -z "$reg_token" ]]; then
+            echo "ghcr token exchange failed"
+            exit 1
+          fi
+
+          keep=$(mktemp)
+          trap 'rm -f "$keep"' EXIT
+
+          norm() {
+            printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/^sha256://'
+          }
+
+          add_keep() {
+            local n
+            n=$(norm "$1")
+            if [[ -z "$n" || "$n" == "null" ]]; then
+              return 0
+            fi
+            if ! grep -qx -- "$n" "$keep"; then
+              printf '%s\n' "$n" >> "$keep"
+            fi
+          }
+
+          fetch_manifest() {
+            curl -fsS \
+              -H "Authorization: Bearer ${reg_token}" \
+              -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+              "https://ghcr.io/v2/${owner}/${package}/manifests/${1}"
+          }
+
+          collect() {
+            local digest="$1"
+            local depth="$2"
+            local man schema child media
+            add_keep "$digest"
+            man=$(fetch_manifest "$digest")
+            schema=$(jq -r '.schemaVersion // empty' <<<"$man")
+            if [[ "$schema" != "2" ]]; then
+              echo "unexpected manifest for ${digest}"
+              printf '%s\n' "$man" | head -c 500
+              echo
+              exit 1
+            fi
+            if [[ "$depth" -le 0 ]]; then
+              return 0
+            fi
+            while IFS=$'\t' read -r child media; do
+              [[ -z "$child" ]] && continue
+              add_keep "$child"
+              case "$media" in
+                *index*|*list*)
+                  collect "$child" $((depth - 1))
+                  ;;
+              esac
+            done < <(jq -r '.manifests[]? | [(.digest // ""), (.mediaType // "")] | @tsv' <<<"$man")
+          }
+
+          collect "$DIGEST" 2
+
+          referrers=$(mktemp)
+          ref_code=$(curl -sS -o "$referrers" -w '%{http_code}' \
+            -H "Authorization: Bearer ${reg_token}" \
+            -H "Accept: application/vnd.oci.image.index.v1+json" \
+            "https://ghcr.io/v2/${owner}/${package}/referrers/${DIGEST}" || true)
+          if [[ "$ref_code" == "200" ]]; then
+            while IFS= read -r child; do
+              [[ -z "$child" ]] && continue
+              add_keep "$child"
+            done < <(jq -r '.manifests[]?.digest // empty' "$referrers")
+          elif [[ "$ref_code" != "404" ]]; then
+            echo "referrers lookup failed: HTTP ${ref_code}"
+            head -c 500 "$referrers"
+            echo
+            exit 1
+          fi
+          rm -f "$referrers"
+
+          current=$(norm "$DIGEST")
+          echo "keep:"
+          sed 's/^/  sha256:/' "$keep"
+
+          versions=$(mktemp)
+          found=0
+          for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            : > "$versions"
+            page=1
+            while :; do
+              body=$(curl -fsS "${api_headers[@]}" \
+                "${base}/versions?per_page=100&page=${page}&state=active")
+              count=$(jq 'length' <<<"$body")
+              if [[ "$count" -eq 0 ]]; then
+                break
+              fi
+              jq -r '.[] | [(.id|tostring), (.name // "")] | @tsv' <<<"$body" >> "$versions"
+              if jq -e --arg n "$current" '[.[] | (.name // "") | ascii_downcase | sub("^sha256:"; "")] | index($n)' <<<"$body" >/dev/null; then
+                found=1
+              fi
+              if [[ "$count" -lt 100 ]]; then
+                break
+              fi
+              page=$((page + 1))
+            done
+            if [[ "$found" -eq 1 ]]; then
+              break
+            fi
+            echo "published digest is not listed yet (attempt ${attempt})"
+            sleep 5
+          done
+          if [[ "$found" -ne 1 ]]; then
+            echo "published digest not found, nothing deleted: ${DIGEST}"
+            exit 1
+          fi
+
+          deleted=0
+          kept=0
+          while IFS=$'\t' read -r id name; do
+            [[ -z "$id" ]] && continue
+            n=$(norm "$name")
+            if grep -qx -- "$n" "$keep"; then
+              echo "keep ${name} (id ${id})"
+              kept=$((kept + 1))
+              continue
+            fi
+            echo "delete ${name} (id ${id})"
+            curl -fsS -X DELETE "${api_headers[@]}" "${base}/versions/${id}" >/dev/null
+            deleted=$((deleted + 1))
+          done < "$versions"
+          rm -f "$versions"
+
+          echo "kept ${kept}, deleted ${deleted}"
 
       - name: Summary
         if: inputs.push
