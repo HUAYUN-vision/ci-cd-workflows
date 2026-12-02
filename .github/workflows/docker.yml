@@ -139,8 +139,10 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
-          provenance: true
-          sbom: true
+          # provenance/sbom кладут в индекс attestation-манифест.
+          # GHCR показывает его как unknown/unknown рядом с linux/amd64.
+          provenance: false
+          sbom: false
 
       - name: Keep only the published image
         if: inputs.push && inputs.registry == 'ghcr.io'
@@ -150,7 +152,7 @@ jobs:
           TOKEN: ${{ secrets.registry-password || github.token }}
         run: |
           # Оставляет в GHCR одну публикацию: digest, который только что запушили,
-          # и манифесты, на которые он ссылается (платформа, attestation, SBOM).
+          # и манифесты платформ, на которые он ссылается.
           # Остальные версии пакета удаляет.
           set -euo pipefail
 
